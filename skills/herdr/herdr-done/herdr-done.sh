@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # Audit whether a herdr session is safe to close.
 #
-#   herdr-done.sh [pane-id] [--work <path>] [--quiet]
+#   herdr-done.sh [pane-id] [--work <path>] [--quiet] [--dissolve]
 #
-# READ-ONLY. It never commits, pushes, merges, or kills a pane — it reports what
-# would be lost if the pane went away right now, and exits non-zero when anything
-# would be. Closing a pane is the irreversible half; that stays with whoever ran
-# the skill, who can see the report first.
+# Without --dissolve it is READ-ONLY: it never commits, pushes, merges, or kills a
+# pane. It reports what would be lost if the pane went away right now, and exits
+# non-zero when anything would be.
+#
+# --dissolve (Nat, 2026-12-13: "make auto dissolve"): when the audit is clean AND
+# the tree is a linked worktree AND removal would lose nothing (no non-junk
+# untracked files, no other agent in the space), it writes the tombstone, unlocks
+# the worktree and hands removal to a detached process that closes the space a
+# few seconds later, then deletes the local branch if it is on a remote and the
+# remote branch if its PR is merged (sha in the tombstone). Any guard that fails = no dissolve, and
+# the reason is printed.
 #
 # Like herdr-sign.sh it describes the SESSION (the pane's cwd), not whatever
 # directory the shell wandered into, and addresses it by agent name.
@@ -14,12 +21,13 @@
 # Exit: 0 = nothing would be lost. 1 = blockers. 2 = no herdr agent for the pane.
 set -uo pipefail
 
-pane=""; work=""; quiet=0; positional=()
+pane=""; work=""; quiet=0; dissolve=0; positional=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --work|-w) work="${2:-}"; shift 2 ;;
         --quiet|-q) quiet=1; shift ;;
-        --help|-h) sed -n '2,14p' "$0"; exit 0 ;;
+        --dissolve|-d) dissolve=1; shift ;;
+        --help|-h) sed -n '2,20p' "$0"; exit 0 ;;
         *) positional+=("$1"); shift ;;
     esac
 done
@@ -168,5 +176,32 @@ if [ "$quiet" = "0" ]; then
     echo
 fi
 
-[ "$verdict" = "blocked" ] && exit 1
+[ "$verdict" = "blocked" ] && { [ "$dissolve" = "1" ] && echo "dissolve: NO — blockers above"; exit 1; }
+[ "$dissolve" = "1" ] || exit 0
+
+# ---- --dissolve: every guard must pass, else say why and stop (exit 0, audit was clean)
+# The guards, tombstones, removal and branch rule 6 live in herdr-dissolve/dissolve.py `finish` (lean merge, #227),
+# shared with /herdr-dissolve go. It also handles the CROSS-REPO unit (2026-12-16): a space bound to a worktree of
+# repo A whose agent pane works in a worktree of repo B (pane cwd, or a symlink in the space worktree). Both are
+# audited, both tombstoned, both removed, both branches cleaned by rule 6, or neither is.
+no() { echo "dissolve: NO — $1"; exit 0; }
+[ "$is_wt" = "1" ] || no "not a linked worktree (a main checkout is never removed)"
+[ -n "$branch" ] || no "detached HEAD"
+
+# the PARENT is the agent on the repo's main checkout (where /herdr-wt ran). It is told AFTER removal, with the real
+# result; no parent = the log line is the record.
+parent=$(herdr pane list 2>/dev/null | python3 -c '
+import json,sys,os
+m=os.path.realpath(sys.argv[1])
+for p in json.load(sys.stdin)["result"]["panes"]:
+    if p.get("agent") and os.path.realpath(p.get("foreground_cwd") or p.get("cwd") or "")==m:
+        print(p["pane_id"]); break
+' "$main")
+
+# removal closes the pane running this, so dissolve.py detaches it (own session, survives the pane) and waits ~8 s,
+# which lets this report reach the agent first
+python3 -I "$HOME/.claude/skills/herdr-dissolve/dissolve.py" finish "$repo_root" --go --detach 8 \
+    --me "$pane_id" --parent "$parent" --addr "$addr" \
+    --reason "herdr-done --dissolve: audit clean${pr_state:+, PR #$pr_num $pr_state}"
+[ $? = 0 ] && echo "dissolve: parent ${parent:-<none on $main>} gets one line after removal; log ~/.herdr/tombstones/herdr-done-dissolve.log"
 exit 0
