@@ -15,6 +15,13 @@ def run(cmd, cwd=None):
     except Exception:
         return ""
 
+def fail(reason, fix, code=1):
+    """Every refusal: the reason and the fixing command, LAST on stdout AND on stderr, then a non-zero exit.
+    Callers pipe through `tail -1`; the last line must say what went wrong, never be blank."""
+    for stream in (sys.stdout, sys.stderr):
+        print(f"  fix: {fix}\n✗ tombstone NOT written: {reason}", file=stream)
+    sys.exit(code)
+
 def main():
     args = [a for a in sys.argv[1:]]
     write = "--write" in args
@@ -22,8 +29,21 @@ def main():
     if "--reason" in args:
         i = args.index("--reason"); reason = args[i + 1]; del args[i:i + 2]
     args = [a for a in args if a != "--write"]
-    if not args: print(__doc__); sys.exit(2)
+    if any(a in ("-h", "--help") for a in args): print(__doc__); sys.exit(0)
+    unknown = [a for a in args if a.startswith("-")]
+    if unknown: fail(f"unknown flag {unknown[0]}", "python3 -I ~/.claude/skills/herdr-dissolve/tombstone.py --help", 2)
+    if not args:
+        # 2026-12-16: `cd <wt> && tombstone.py --write` printed this usage, exit 2, and `| tail -1` showed a blank
+        # line: two worktrees went without a record. No path now means the worktree of the current directory.
+        top = run(["git", "rev-parse", "--show-toplevel"])
+        if not top: fail("no worktree path given and the current directory is not in a git worktree",
+                         "python3 -I ~/.claude/skills/herdr-dissolve/tombstone.py <worktree-path> --write --reason \"...\"", 2)
+        print(f"(no path given: using the current worktree {top})", file=sys.stderr)
+        args = [top]
+    if len(args) > 1: fail(f"one worktree path only, got {len(args)}: {' '.join(args)}",
+                           f"python3 -I ~/.claude/skills/herdr-dissolve/tombstone.py {args[0]} --write", 2)
     path = os.path.realpath(args[0])
+    if not os.path.isdir(path): fail(f"no such folder: {path}", "git worktree list", 1)
 
     wts, cur = [], {}
     for line in run(["git", "-C", path, "worktree", "list", "--porcelain"]).split("\n"):
@@ -33,8 +53,9 @@ def main():
         k, _, v = line.partition(" "); cur[k] = v or True
     if cur: wts.append(cur)
     me = next((w for w in wts if os.path.realpath(w["worktree"]) == path), None)
+    if not wts: fail(f"{path} is not a git worktree", f"git -C {path} rev-parse --show-toplevel", 1)
     if not me or me is wts[0]:
-        print("refusing: not a linked worktree (a main checkout is never tombstoned)"); sys.exit(2)
+        fail(f"{path} is not a linked worktree (a main checkout is never tombstoned)", f"git -C {path} worktree list", 1)
     main_path, main_sha = wts[0]["worktree"], wts[0]["HEAD"]
     repo = os.path.basename(main_path)
     branch = (me.get("branch") or "").replace("refs/heads/", "") or "(detached)"
@@ -45,7 +66,8 @@ def main():
     label, sessions = os.path.basename(path), []
     try:
         for w in json.loads(run(["herdr", "workspace", "list"]))["result"]["workspaces"]:
-            if os.path.realpath((w.get("worktree") or {}).get("checkout_path", "")) == path:
+            cp = (w.get("worktree") or {}).get("checkout_path", "")
+            if cp and os.path.realpath(cp) == path:   # realpath("") is the cwd: unbound spaces matched
                 label = w.get("label", label); wid = w["workspace_id"]
                 for p in json.loads(run(["herdr", "pane", "list"]))["result"]["panes"]:
                     if p.get("workspace_id") == wid and p.get("agent_session"):
@@ -104,18 +126,24 @@ def main():
 
     vault = os.path.join(main_path, "ψ", "memory", "tombstones")
     dest_dir = vault if os.path.isdir(os.path.join(main_path, "ψ")) else os.path.expanduser(f"~/.herdr/tombstones/{repo}")
-    dest = os.path.join(dest_dir, f"{now.strftime('%Y-%m-%d')}_{label}.md")
+    fname = label.replace("/", "_").replace(os.sep, "_") or "worktree"   # a branch-style label `wt/x` made a missing subfolder
+    dest = os.path.join(dest_dir, f"{now.strftime('%Y-%m-%d')}_{fname}.md")
     n = 2
     while os.path.exists(dest):
-        dest = os.path.join(dest_dir, f"{now.strftime('%Y-%m-%d')}_{label}-{n}.md"); n += 1
+        dest = os.path.join(dest_dir, f"{now.strftime('%Y-%m-%d')}_{fname}-{n}.md"); n += 1
 
     print(text)
     print(f"destination: {dest}")
     for b in blockers: print(f"BLOCKER: {b}")
     if write:
-        os.makedirs(dest_dir, exist_ok=True)
-        open(dest, "x", encoding="utf-8").write(text)
-        print("written." + ("  Blockers above still apply to removal." if blockers else ""))
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+            with open(dest, "x", encoding="utf-8") as fh: fh.write(text)
+        except OSError as e:
+            fail(f"cannot write {dest}: {e}", f"ls -ld {dest_dir}", 1)
+        if not os.path.isfile(dest) or os.path.getsize(dest) == 0:
+            fail(f"{dest} is missing or empty after the write", f"ls -l {dest_dir}", 1)
+        print(f"written: {dest}" + ("  (blockers above still apply to removal)" if blockers else ""))
     else:
         print("dry run - add --write to save it")
 
